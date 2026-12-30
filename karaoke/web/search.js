@@ -173,6 +173,7 @@ export function createVideoSearch(onChange, fetcher = fetch, getLocal = () => []
 }
 
 export function lyricLabel(song) {
+  if (song.without_lyrics) return {text:'未加歌词', available:false, title:'按你的选择播放原 MV，没有另加歌词字幕。'};
   if (song.lyrics_unavailable) return {text:'歌词暂缺', available:false, title:'这版录音还没有可用字幕。点歌后会重新准备。'};
   if (song.lyrics_need_review) return {text:'歌词待校对', available:true, title:'已有歌词，正文或字幕时间还需校对。'};
   if (song.status === 'completed' || (song.lyrics?.status === 'available' && song.lyrics.expires_at > Date.now()/1000)) {

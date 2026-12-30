@@ -475,8 +475,8 @@ function renderVideoResults(providers, mode = videoSource) {
   const results = local ? info.results : info.results.map(song => {
     const cached = libraryBySource.get(queueKey(song));
     if (!cached) return song;
-    const {status, lyrics_need_review, lyrics_unavailable} = cached;
-    return {...song, status, lyrics_need_review, lyrics_unavailable};
+    const {status, lyrics_need_review, lyrics_unavailable, without_lyrics} = cached;
+    return {...song, status, lyrics_need_review, lyrics_unavailable, without_lyrics};
   });
   const metadata = info.metadata || catalogueSelection || {};
   const catalogueHeading = metadata.catalogue_section === 'videos' ? '歌手视频' : metadata.catalogue_section === 'releases' ? '歌手作品' : '热门歌曲';
@@ -526,7 +526,7 @@ function renderVideoResults(providers, mode = videoSource) {
 }
 
 function lyricNote(song) {
-  if (!song?.lyrics_unavailable && !song?.lyrics_need_review) return '';
+  if (!song?.lyrics_unavailable && !song?.lyrics_need_review && !song?.without_lyrics) return '';
   const {title, text} = lyricLabel(song);
   return `<span class="lyric-status" title="${escape(title)}">${text}</span>`;
 }
@@ -1017,6 +1017,7 @@ function renderQueue() {
     return `<article class="queue-entry ${active ? 'current' : ''}" data-entry="${escape(entry.id)}"><span class="entry-number">${singing ? '♫' : String(page.offset+i+1).padStart(2,'0')}</span>
       <button class="entry-cover" data-action="preview" aria-label="${active ? '查看播放' : '预览'}：${escape(entry.title)}">${entry.poster ? `<img class="entry-art" src="${escape(entry.poster)}" alt="" loading="lazy">` : `<span class="entry-art">♪</span>`}</button>
       <div class="entry-info"><h3 class="entry-title"><button data-action="preview">${escape(entry.title)}</button></h3><div class="song-info-row"><p class="entry-artist">${escape(entry.artist || 'YouTube 视频')}</p>${finishing ? '<span class="entry-status">等待同步移除</span>' : entry.status === 'failed' ? '' : preparationElapsedHTML(entry) || status || lyricNote(entry)}</div>${entry.status === 'running' ? `<div class="preparation-slot">${preparationHTML(entry)}</div>` : entry.status === 'failed' ? `<p class="entry-error">${escape(statusText(entry))}</p>` : warning}</div>
+      ${entry.can_skip_lyrics && !finishing ? `<button class="entry-choice" data-action="without-lyrics" aria-label="不加歌词播放：${escape(entry.title)}">不加歌词播放</button>` : ''}
       <div class="entry-tools">${retry && !finishing ? `<button data-action="${retry.action}" aria-label="${retry.label}：${escape(entry.title)}">${icon('restart')}${retry.label}</button>` : ''}<button data-action="top" aria-label="置顶：${escape(entry.title)}" ${!finishing && movable.has(entry.id) ? '' : 'disabled'}>${icon('up')}置顶</button><button data-action="remove" aria-label="移除：${escape(entry.title)}" ${finishing || disconnected ? 'disabled' : ''}>${icon('trash')}移除</button></div></article>`;
   }).join('');
 }
@@ -1305,7 +1306,7 @@ function renderState() {
       videoSearch.refreshLocal(searchSongs.some(song => {
         const cached = libraryBySource.get(queueKey(song));
         return song.status !== cached?.status || song.lyrics_need_review !== cached?.lyrics_need_review ||
-          song.lyrics_unavailable !== cached?.lyrics_unavailable;
+          song.lyrics_unavailable !== cached?.lyrics_unavailable || song.without_lyrics !== cached?.without_lyrics;
       }));
     }
     updatePreparation($('screen-preparation'), current());
@@ -1425,6 +1426,12 @@ bindAimedButton($('queue-list'), async (event, target, pressedId) => {
   const id = button.closest('[data-entry]').dataset.entry;
   const action = button.dataset.action;
   if (action === 'retry') return retryPreparation(id);
+  if (action === 'without-lyrics') {
+    button.disabled = true;
+    if (await roomCommand('without_lyrics', {entry_id:id})) toast('正在准备，不加歌词');
+    else button.disabled = false;
+    return;
+  }
   if (action === 'preview') return previewVideo(state.entries.find(entry => entry.id === id));
   if (action === 'top') {
     const order = queueOrder(id);

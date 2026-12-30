@@ -32,6 +32,8 @@ HTTP 和 SSE 的房间快照共用 `stream`（服务实例标识）和 `sequence
 
 常规歌词查找和同源人工字幕都未取得正文时，任务必须返回 `failed`、`error.code=prepare_lyrics_failed`，保留音轨与查找诊断，不发布无字幕成品。空字幕时间轴一律不能通过产物验收，旧的 `playback_without_lyrics` 标记也不例外；已有正文的对齐失败继续按原有规则处理。
 
+唯一的例外由用户逐首决定：未取得正文的失败条目带 `can_skip_lyrics`，可发送 `{ "action": "without_lyrics", "entry_id": "…" }`，按原 MV 准备，不另加歌词。下载、分离或已有正文后的对齐失败不适用。任务保留原 ID，复用已完成的分离结果。成品的 `validation_scope=playback_lyrics_declined`，`cues.json` 为 `[]`，条目带 `without_lyrics`；请求中没有 `without_lyrics` 时，这个标记不能通过验收。
+
 普通点歌的人工字幕文本回退先尝试筛选正文，任何省略部分都须确认是对白。筛选请求失败时保留全部人工字幕正文（包括对白），`caption-lyrics-review.json` 记录 `selection=complete_manual_captions` 和脱敏的 `selection_error`。不使用原字幕时间对齐，继续正常声学对齐和完整性校验；成功的 `validation_scope=playback_lyrics_first`，来源仍为 `source_manual_subtitles`。无效筛选结果、不同视频、自动字幕或翻译轨不会因这条回退被接纳；已取得正文后的对齐失败也不能发布为无歌词成品。
 
 重新准备复用下载时，同时查找同一视频的成功人工字幕缓存；来源信息、读取实现与字幕正文哈希必须匹配，目标仍须有同语种人工轨。完成后保留轻量下载检查点，让已过期的签名字幕地址不影响复用；错误响应、损坏正文或缺少校验记录的旧缓存仍重新获取。
@@ -41,7 +43,7 @@ HTTP 和 SSE 的房间快照共用 `stream`（服务实例标识）和 `sequence
 | `GET /v1/library` | 按来源列出当前任务及已准备／待恢复歌曲，实际文件完整时才标记为已准备 |
 | `GET /v1/room` | 待唱 `entries`、倒序演唱记录 `history`、准备状态和兼容旧客户端的播放字段 |
 | `POST /v1/room/entries` | 传入 `{ "url": "..." }` 点新歌，或 `{ "job_id": "..." }` 复用已准备歌曲 |
-| `POST /v1/room/commands` | 支持 `finish`、`remove`、`record_played`、`reorder`、`retry`、`reprepare` 和旧客户端播放命令 |
+| `POST /v1/room/commands` | 支持 `finish`、`remove`、`record_played`、`reorder`、`retry`、`reprepare`、`without_lyrics` 和旧客户端播放命令 |
 | `GET /v1/room/events` | 推送 `room` 完整快照、`room_patch` 增量更新；空闲时发送 `ping`；遥控事件见下文 |
 | `POST /v1/remote/display/register` | 播放屏注册当前会话，取得或复用浏览器的 Cookie |
 | `POST /v1/remote/display/claim` | 播放屏批量领取当前会话内尚未确认且仍有效的指令 |
@@ -150,6 +152,7 @@ curl -sS http://127.0.0.1:8746/v1/jobs \
 |---|---|---|
 | `mv_audio` | `instrumental_backing` | 兼容旧请求的记录字段，不改变当前静音视频或网页混音；网页只调节主唱增益 |
 | `lyrics` | 自动 | 字符串数组或按换行分句的文本；应与该视频版本实际演唱一致 |
+| `without_lyrics` | `false` | 不查找歌词，按无字幕准备；不能与 `lyrics` 同时使用，不适用于严格音频验收 |
 | `language` | 自动 | ISO 语言代码或名称，如 `zh` / `ja` / `en` / `ko-KR` / `fr` / `ru` 或 `Chinese` / `Korean`；处理时按安装的 Whisper 模型能力解析 |
 | `title`、`artist` | 自动 | 覆盖片头歌曲和原唱信息 |
 | `force` | `false` | 强制创建新任务，不复用同链接、参数、流水线版本的任务 |

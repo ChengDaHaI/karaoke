@@ -244,3 +244,7 @@ body[data-view="player"] .workspace{
 .is-remote .screen-cover p{margin:0;font-size:16px;color:#fff}
 .remote-queue-tools{display:flex;align-items:center;gap:12px;margin-top:10px;color:var(--muted);font-size:13px;line-height:1.45}
 .remote-queue-tools button{flex:none;margin-left:auto;min-height:44px;padding:0 10px;color:var(--text);background:var(--panel-raised);border-radius:8px;font-size:inherit}
+
+/* The way forward for a song whose lyrics could not be found. */
+.entry-choice{grid-column:2/-1;min-height:44px;margin:10px 1px 0 0;font-size:13px;border:1px solid var(--line);border-radius:6px;background:var(--bg)}
+.entry-choice:hover:not(:disabled){background:var(--gold-soft)}

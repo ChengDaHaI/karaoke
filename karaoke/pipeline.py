@@ -31,6 +31,7 @@ from .cache import can_restore_video
 from .job_schema import (
     JobRequest,
     download_backoff,
+    lyrics_declined,
     playback_stems,
     preparation_rank,
     provider_error,
@@ -1262,6 +1263,9 @@ class Pipeline:
             raise StageFailure('configuration', '找不到分离环境的 Python，请设置 KARAOKE_SEPARATOR_PYTHON')
         if self.separation_backend not in ('torch', 'mlx'):
             raise StageFailure('configuration', 'KARAOKE_SEPARATION_BACKEND 只能是 torch 或 mlx')
+        without_lyrics = bool(self.request.get('without_lyrics'))
+        if without_lyrics and self.strict_audio:
+            raise StageFailure('configuration', '严格音频验收需要歌词，不能选择不加歌词')
         import soundfile as sf
         text_error = None
         artifacts = dict(instrumental='stems/instrumental.wav',
@@ -1273,7 +1277,7 @@ class Pipeline:
             text, text_duration = None, None
             def start_text(metadata, duration):
                 nonlocal text, text_duration
-                if text is None and not self.strict_audio:
+                if text is None and not self.strict_audio and not without_lyrics:
                     text_duration = duration
                     text = pool.submit(self.prepare_text, metadata, duration)
             self.metadata_ready = start_text if not self.strict_audio else None
@@ -1330,7 +1334,8 @@ class Pipeline:
                 *(['-ar', '16000', '-ac', '1', '-c:a', 'libmp3lame', '-b:a', '64k',
                    self.output/'vocals-asr.mp3'] if self.strict_audio else [])])
             try:
-                lyrics = self.prepare_text(metadata, source_duration, lead) if text is None else text.result()
+                lyrics = (self.decline_lyrics(metadata) if without_lyrics else
+                          self.prepare_text(metadata, source_duration, lead) if text is None else text.result())
                 # Re-evaluate duration-dependent selection if provider metadata
                 # differs materially from the actual audio. Queries remain cached.
                 if text is not None and abs(text_duration-source_duration) > 1:
@@ -1351,18 +1356,19 @@ class Pipeline:
                         text_error = None
             if isinstance(text_error, LyricsNotFound):
                 raise text_error
-            if text_error is None:
-                lyrics = self.resolve_lyric_language(lyrics)
-                lyrics, text_error = self.align_candidates(lyrics, metadata, duration, packaging)
-            else:
+            if text_error is not None:
                 lyrics = self.playback_fallback(metadata, duration, text_error)
                 self.validate_alignment(lyrics, duration, packaging)
+            elif not without_lyrics:  # Declined lyrics leave nothing to align.
+                lyrics = self.resolve_lyric_language(lyrics)
+                lyrics, text_error = self.align_candidates(lyrics, metadata, duration, packaging)
+            assert lyrics is not None
             render_info = dict(title=lyrics['title'], artist=lyrics['artist'], language=lyrics['language'],
                                duration_seconds=duration)
             def prepare_picture():
                 assert video is not None
                 source_metadata = video.result()
-                self.render_picture(render_info)
+                (self.render_plain_picture if without_lyrics else self.render_picture)(render_info)
                 return source_metadata
             picture = pool.submit(prepare_picture) if video is not None else None
             records, compressed = packaging.result()
@@ -1392,7 +1398,8 @@ class Pipeline:
         result.update(processing_seconds=round(time.perf_counter()-started, 3), timings=self.timings,
                       stage_timeline=self.timeline,
                       reused_stages=self.checkpoints.reused,
-                      validation_scope=('playback_with_lyrics_review' if text_error is not None else
+                      validation_scope=('playback_lyrics_declined' if without_lyrics else
+                                        'playback_with_lyrics_review' if text_error is not None else
                                         'playback_lyrics_first' if lyrics.get('provenance', {}).get('route') == 'lyrics_first' else
                                         'audio_and_lyrics' if self.audio_only else 'full_mv'))
         write_json(self.output/('audio-result.json' if self.audio_only else 'result.json'), result)
@@ -1750,6 +1757,43 @@ class Pipeline:
                     '--countdown', '--output', picture])
         return picture
 
+    def decline_lyrics(self, metadata):
+        """Publish an explicitly empty timeline for a singer who chose no lyrics."""
+        song = video_song_info(metadata)
+        song.update({key: self.request[key] for key in ('title', 'artist') if self.request.get(key)})
+        lyrics = dict(title=song['title'], artist=song['artist'], language=None, lines=[], id='song',
+                      source_url=self.request['url'], provenance=dict(kind='declined', needs_review=False))
+        write_json(self.output/'lyrics.json', lyrics)
+        write_json(self.output/'cues.json', [])
+        write_json(self.output/'quality.json', dict(lines=0, units=0, lyrics_provenance=lyrics['provenance'],
+            onset_accuracy=None, separation_purity=None))
+        return lyrics
+
+    def render_plain_picture(self, result):
+        """Song credits without captions. Kept apart so the subtitle renderer's version is unaffected."""
+        from render_subtitles import video_frame_rate
+        from subtitle_style import TOKENS, song_intro_image
+        picture = self.output/'captioned-picture.mp4'
+        report = picture.with_suffix('.render.json')
+        with self.checkpoints.stage('render_picture', inputs=[self.video], outputs=[picture, report],
+                config=dict(render_config(result), implementation=inspect.getsource(type(self).render_plain_picture))) as reused:
+            if not reused:
+                fps, duration, intro = video_frame_rate(self.video), str(result['duration_seconds']), TOKENS['intro']
+                filters = ('[0:v]scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,'
+                           f'setpts=PTS-STARTPTS,fps={fps},tpad=stop=-1:stop_mode=clone')
+                credits = []
+                if result['title'].strip():
+                    path = picture.with_suffix('.intro.png')
+                    song_intro_image(dict(title=result['title'], artist=result['artist'])).save(path)
+                    credits = ['-i', path]
+                    filters += f"[base];[base][1:v]overlay=0:{intro['top']}:enable='lt(t,{intro['maximum_seconds']})'"
+                self.run('render', ['ffmpeg', '-v', 'error', '-nostdin', '-y', '-i', self.video, *credits,
+                    '-filter_complex', filters+',format=yuv420p[v]', '-map', '[v]', '-an', '-t', duration,
+                    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '19', '-threads', '4',
+                    '-movflags', '+faststart', picture])
+                write_json(report, dict(countdown=dict(events=[]), opening_countdown=None))
+        return picture
+
     def render_video(self, result, picture=None):
         paths = {name: self.output/a['path'] for name, a in result['artifacts'].items()}
         readings = self.reading_inputs(result, paths['subtitles'])
@@ -1806,7 +1850,7 @@ class Pipeline:
             # StageCache unlinks stale outputs. Keep the published file until
             # the worker has verified and committed its replacement.
             artifact['path'] = 'mv-refreshed.mp4' if artifact['path'] == 'mv.mp4' else 'mv.mp4'
-        self.render_video(result)
+        self.render_video(result, self.render_plain_picture(result) if lyrics_declined(result) else None)
         path = self.output/artifact['path']
         artifact.update(bytes=path.stat().st_size, sha256=file_hash(path))
         result['video_restore'] = dict(processing_seconds=round(time.perf_counter()-started, 3), timings=self.timings)

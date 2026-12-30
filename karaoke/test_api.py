@@ -292,7 +292,7 @@ else:
         assert client.get(f"/v1/jobs/{job['id']}/artifacts/subtitles").status_code == 409
 
 
-@pytest.mark.parametrize('case', ['missing', 'alignment_failure', 'found_text', 'unclassified', 'damaged_audio'])
+@pytest.mark.parametrize('case', ['missing', 'alignment_failure', 'found_text', 'unclassified', 'damaged_audio', 'not_chosen'])
 def test_missing_lyrics_never_publish_even_with_legacy_fallback_marker(tmp_path, case):
     def worker(folder):
         after = """r=json.loads((p/'result.json').read_text()); case=sys.argv[2]
@@ -305,6 +305,7 @@ r.update(validation_scope='playback_without_lyrics',quality={
 (p/'lyrics-first-lookup.json').write_text(json.dumps({'status':'no_matching_published_text'}))
 (p/'playback-warning.json').write_text(json.dumps(r['quality']['playback_fallback']))
 if case=='unclassified': r.pop('validation_scope')
+if case=='not_chosen': r['validation_scope']='playback_lyrics_declined'
 if case=='damaged_audio': (p/'lead.wav').write_bytes(b'damaged')
 (p/'result.json').write_text(json.dumps(r))
 """
@@ -6218,7 +6219,7 @@ def test_download_selects_720p_without_reducing_audio_quality(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize('mode', ['full', 'audio', 'playback_audio'])
-@pytest.mark.parametrize('failure', ['lyrics_not_found', 'caption_text', 'caption_alignment_error', 'previous_lyrics', 'supplied_lyrics', 'transcribe', 'prepare_lyrics', 'align_words', 'align_phonemes', 'no_subtitles', 'separate_lead', 'package_three_stems', 'validate_timing', 'overlap', 'dependency_overlap', 'render_overlap', 'video_overlap', 'compression_overlap'])
+@pytest.mark.parametrize('failure', ['declined_lyrics', 'lyrics_not_found', 'caption_text', 'caption_alignment_error', 'previous_lyrics', 'supplied_lyrics', 'transcribe', 'prepare_lyrics', 'align_words', 'align_phonemes', 'no_subtitles', 'separate_lead', 'package_three_stems', 'validate_timing', 'overlap', 'dependency_overlap', 'render_overlap', 'video_overlap', 'compression_overlap'])
 def test_playback_survives_text_failure_but_audio_and_acceptance_remain_strict(tmp_path, monkeypatch, mode, failure):
     import soundfile as sf
     audio_only, strict = mode != 'full', mode == 'audio'
@@ -6243,6 +6244,8 @@ def test_playback_survives_text_failure_but_audio_and_acceptance_remain_strict(t
         monkeypatch.setattr(source_captions, 'prepare_caption_lyrics', lambda *args: lyrics)
     if failure == 'supplied_lyrics':
         pipeline.request['lyrics'] = lyrics['lines']
+    if failure == 'declined_lyrics':
+        pipeline.request['without_lyrics'] = True
     (tmp_path/'source.json').write_text(json.dumps(dict(audio_only=failure == 'video_overlap')))
     (tmp_path/'poster.jpg').write_bytes(b'poster fixture')
     (tmp_path/'alignment').mkdir()
@@ -6309,6 +6312,7 @@ def test_playback_survives_text_failure_but_audio_and_acceptance_remain_strict(t
         fail('validate_timing')
     monkeypatch.setattr(pipeline, 'validate_alignment', validate)
     monkeypatch.setattr(pipeline, 'render_picture', lambda result: picture_started.set())
+    monkeypatch.setattr(pipeline, 'render_plain_picture', lambda result: picture_started.set())
     def promote(metadata, source):
         assert alignment_started.wait(5), 'Alignment waited for the picture download'
         return metadata
@@ -6320,6 +6324,15 @@ def test_playback_survives_text_failure_but_audio_and_acceptance_remain_strict(t
         if failure == 'dependency_overlap':
             assert sf.info(tmp_path/'vocals-16k.wav').samplerate == 16000
             assert (tmp_path/'vocals-asr.mp3').exists() == strict
+    elif failure == 'declined_lyrics' and strict:
+        with pytest.raises(StageFailure, match='不加歌词'):
+            pipeline.execute()
+    elif failure == 'declined_lyrics':
+        result = pipeline.execute()
+        assert result['validation_scope'] == 'playback_lyrics_declined' and result['quality']['lines'] == 0
+        assert json.loads((tmp_path/'cues.json').read_text()) == []
+        assert not lyrics_started.is_set() and not alignment_started.is_set() and validated == []
+        assert ('mv' in result['artifacts']) == (not audio_only)
     elif strict or failure in ('lyrics_not_found', 'previous_lyrics', 'supplied_lyrics', 'separate_lead', 'package_three_stems', 'no_subtitles', 'caption_alignment_error', 'validate_timing'):
         with pytest.raises(StageFailure) as caught:
             pipeline.execute()
@@ -6359,6 +6372,32 @@ def test_playback_survives_text_failure_but_audio_and_acceptance_remain_strict(t
         assert result['audio_storage']['source_gain'] == .8
         assert (tmp_path/'audio-result.json').exists() == audio_only
         assert validated == [True], 'Playback fallback bypassed the common timing gate'
+
+
+def test_declined_lyrics_render_the_whole_picture_with_only_song_credits(tmp_path):
+    from PIL import Image, ImageChops
+    source = tmp_path/'source.mkv'
+    subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'color=navy:s=320x180:r=10:d=7',
+                    '-c:v', 'libx264', str(source)], check=True)
+    pipeline = Pipeline(dict(url=URL, without_lyrics=True), tmp_path/'job', device='cpu')
+    pipeline.video = source
+    lyrics = pipeline.decline_lyrics(dict(title='Example', artist='Singer'))
+    # The recording outlasts its picture, so the last frame must be held.
+    result: dict[str, Any] = dict(lyrics, duration_seconds=8, artifacts={key: dict(path=path) for key, path in
+                                                         (('mv', 'mv.mp4'), ('subtitles', 'cues.json'))})
+    pipeline.render_video(result, pipeline.render_plain_picture(result))
+    frames = []
+    for second in (1, 7.5):
+        path = tmp_path/f'{second}.png'
+        subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-ss', str(second), '-i', str(pipeline.output/'mv.mp4'),
+                        '-frames:v', '1', str(path)], check=True)
+        frames.append(Image.open(path).convert('RGB'))
+    credits, singing = frames
+    assert credits.size == (1280, 720)
+    plain = Image.new('RGB', singing.size, singing.getpixel((0, 0)))
+    assert np.asarray(ImageChops.difference(singing, plain)).max() < 8
+    assert np.asarray(ImageChops.difference(credits, plain)).max() > 100
+    assert result['quality']['opening_countdown'] is None and result['artifacts']['mv']['render_key'] == video_render_key()
 
 
 @pytest.mark.parametrize('change', [None, 'url', 'metadata', 'code', 'lyrics_source'])

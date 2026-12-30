@@ -39,6 +39,7 @@ def media(tmp_path_factory):
 @pytest.fixture
 def pages(tmp_path, media, browser, request):
     app = create_app(tmp_path, version='test', worker_command=lambda _: pytest.fail('unexpected preparation'))
+    request.node.app = app
     store, room = app.state.store, app.state.room
     state = room.read()
     for title in 'ABC':
@@ -495,3 +496,20 @@ def test_landscape_embed_shows_storage_error_and_allows_retry(pages):
     expect(page.locator('#preview-add')).to_be_in_viewport(ratio=1)
     page.locator('#close-preview').click()
     assert not page.evaluate('JSON.parse(localStorage.karaokeAudition).owner')
+
+
+@pytest.mark.parametrize('pages', ['C'], indirect=True)
+def test_missing_lyrics_can_be_skipped_from_the_queue(pages, request):
+    owner, _ = pages
+    store = request.node.app.state.store
+    job_id = store.list(limit=1)[0]['id']
+    button = owner.locator('[data-entry="C"]').get_by_role('button', name='不加歌词播放')
+    store.update(job_id, status='failed', error=dict(code='download_failed', message='下载失败'))
+    expect(owner.locator('[data-entry="C"] .entry-error')).to_have_text('下载失败')
+    expect(button).to_have_count(0)
+    store.update(job_id, error=dict(code='prepare_lyrics_failed', message='未找到可靠的歌词正文'))
+    button.click()
+    expect(owner.locator('#toast')).to_contain_text('不加歌词')
+    expect(button).to_have_count(0)
+    saved = store.read(job_id)
+    assert saved['status'] == 'queued' and saved['input']['without_lyrics']

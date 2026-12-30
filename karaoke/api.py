@@ -43,6 +43,7 @@ from .cache import (
 from .job_schema import (
     JobRequest,
     download_backoff,
+    lyrics_declined,
     playback_stems,
     playback_version,
     preparation_rank,
@@ -145,6 +146,8 @@ def validated_result(folder):
     problem = playback_problem(folder, result)
     if problem:
         raise ValueError(f'Invalid playback output: {problem}')
+    if lyrics_declined(result) and not json.loads((folder/'request.json').read_text()).get('without_lyrics'):
+        raise ValueError('Only a request to sing without lyrics may omit subtitles')
     for name in artifacts.keys() - {'mv', 'subtitles', *playback_stems(artifacts)}:
         if not valid_artifact(folder, artifacts[name]):
             if name == 'poster':
@@ -345,7 +348,8 @@ class Store:
                    ('queued', json.dumps(doc, ensure_ascii=False), doc['id']))
         return doc
 
-    def retry(self, job_id, version):
+    def retry(self, job_id, version, inputs=None):
+        """Resume a failed job; changed inputs keep its finished audio stages."""
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute("SELECT doc FROM jobs WHERE id=? AND status='failed'", (job_id,)).fetchone()
@@ -356,6 +360,8 @@ class Store:
                 raise HTTPException(409, '保留的音轨或字幕不完整，无法补回视频')
             if doc.get('restore_video') and self.media_in_use(db, job_id):
                 raise HTTPException(409, '这首歌正在使用，请稍后重试更新视频')
+            if inputs is not None:
+                doc['input'] = inputs
             return self.requeue(db, doc, version)
 
     def create(self, payload, version):

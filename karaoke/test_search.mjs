@@ -754,6 +754,9 @@ test('lyric priority keeps unconfirmed versions and separates availability from 
     {title:'Ready',status:'completed'}];
   assert.equal(lyricLabel(missing).text,'歌词暂缺');
   assert.equal(lyricLabel(review).text,'歌词待校对');
+  const declined={title:'Declined',status:'completed',without_lyrics:true};
+  assert.deepEqual([lyricLabel(declined).text,lyricLabel(declined).available],['未加歌词',false]);
+  assert.deepEqual(librarySongs([declined]),[declined]);
   assert.deepEqual(librarySongs(songs).map(s=>s.title),['Review','Ready']);
   assert.deepEqual(orderResults(songs,'lyrics').map(s=>s.title),['Found','Ready','Review','Unchecked','Expired','Missing','Failed']);
   assert.deepEqual(orderResults(songs,'ready').map(s=>s.title),['Review','Ready','Unchecked','Expired','Missing','Found','Failed']);

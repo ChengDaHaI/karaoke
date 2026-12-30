@@ -14,7 +14,13 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .cache import can_restore_video, playback_state, valid_artifact
-from .job_schema import JobRequest, download_backoff, playback_version, thumbnail_url
+from .job_schema import (
+    JobRequest,
+    download_backoff,
+    lyrics_declined,
+    playback_version,
+    thumbnail_url,
+)
 
 PRESETS = {
     'instrumental': dict(instrumental=1., backing_vocals=0., lead_vocals=0.),
@@ -36,6 +42,12 @@ def lyrics_need_review(result):
                 any(timing.get(key) for key in ('unresolved', 'estimated_spans', 'pending_review_lines', 'unverified_lines')))
 
 
+def can_skip_lyrics(job):
+    """Offer this only when no lyric text was found, never to hide a download or timing failure."""
+    return bool(job['status'] == 'failed' and not job.get('restore_video')
+                and (job.get('error') or {}).get('code') == 'prepare_lyrics_failed')
+
+
 def artifact_url(job_id, name, artifact):
     url = f'/v1/jobs/{job_id}/artifacts/{name}'
     return url + ('?' + urlencode({'v': artifact['sha256']}) if artifact.get('sha256') else '')
@@ -51,7 +63,7 @@ class StemLevels(BaseModel):
 class RoomCommand(BaseModel):
     model_config = ConfigDict(extra='forbid')
     room_id: str | None = None
-    action: Literal['play', 'pause', 'seek', 'next', 'select', 'remove', 'finish', 'record_played', 'reorder', 'mix', 'levels', 'pitch', 'ready', 'buffering', 'retry', 'reprepare']
+    action: Literal['play', 'pause', 'seek', 'next', 'select', 'remove', 'finish', 'record_played', 'reorder', 'mix', 'levels', 'pitch', 'ready', 'buffering', 'retry', 'reprepare', 'without_lyrics']
     entry_id: str | None = None
     position: float = Field(default=0, ge=0, allow_inf_nan=False)
     order: list[str] | None = None
@@ -582,7 +594,8 @@ class Room:
             poster=(artifacts['poster']
                     if (job['status'] == 'completed' or job.get('restore_video')) and 'poster' in artifacts
                     else thumbnail_url(song_info.get('thumbnail')) or featured.get('poster')),
-            lyrics_need_review=lyrics_need_review(result),
+            lyrics_need_review=lyrics_need_review(result), without_lyrics=lyrics_declined(result),
+            can_skip_lyrics=can_skip_lyrics(job),
             opening_countdown=result.get('quality', {}).get('opening_countdown'),
             artifacts=artifacts, playback_version=playback_version(result))
 
@@ -698,7 +711,8 @@ class Room:
                 by_url[url] = song
             song.update({key: info[key] for key in ('title', 'artist', 'url', 'language', 'duration',
                 'poster', 'status', 'active_stages', 'stage_progress', 'preparation_started_at', 'next_retry_at', 'error',
-                'artifacts', 'playback_version', 'lyrics_unavailable', 'lyrics_need_review', 'video_refresh_error')})
+                'artifacts', 'playback_version', 'lyrics_unavailable', 'lyrics_need_review', 'without_lyrics',
+                'video_refresh_error')})
             can_add_by_id = job.get('restore_video') or job['status'] in ('queued', 'running', 'completed')
             song['job_id'] = job['id'] if can_add_by_id else None
         return songs
@@ -778,7 +792,7 @@ class Room:
             return self.snapshot()  # Skipping an unprepared song must not delete it.
         if action in ('pause', 'seek', 'ready', 'buffering', 'next') and command.entry_id != state['current_id']:
             raise HTTPException(409, '已经切换到另一首歌')
-        if action in ('select', 'remove', 'retry', 'reprepare') and entry is None:
+        if action in ('select', 'remove', 'retry', 'reprepare', 'without_lyrics') and entry is None:
             raise HTTPException(404, '歌曲已从歌单移除')
         self.mark_played(state)
         removed = None
@@ -901,11 +915,19 @@ class Room:
                 entry['job_id'] = job['id']
             if not cached:
                 self.worker.queue.put_nowait(job['id'])
+        elif action == 'without_lyrics':
+            assert entry is not None  # Missing entries were handled above.
+            old = self.store.read(entry['job_id'])
+            if not can_skip_lyrics(old):
+                raise HTTPException(409, '歌曲状态已改变，请查看最新进度')
+            payload = JobRequest.model_validate({**old['input'], 'lyrics': None, 'without_lyrics': True})
+            job = self.store.retry(old['id'], self.version, payload.model_dump())
+            self.worker.queue.put_nowait(job['id'])
         if action in ('play', 'select', 'ready', 'next'):
             selected = next((e for e in state['entries'] if e['id'] == state['current_id']), None)
             if selected:
                 self.store.touch(selected['job_id'])
         self.save(state, removed=removed)
-        if action in ('next', 'remove', 'finish', 'select', 'retry', 'reprepare'):
+        if action in ('next', 'remove', 'finish', 'select', 'retry', 'reprepare', 'without_lyrics'):
             self.store.cache.enforce()
         return self.snapshot()

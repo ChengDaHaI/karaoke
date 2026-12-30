@@ -12,7 +12,7 @@ from functools import lru_cache
 from typing import TypedDict
 from uuid import UUID
 
-from .job_schema import playback_stems
+from .job_schema import lyrics_declined, playback_stems
 from .stage_cache import digest, retained_files
 
 GIB = 1024**3
@@ -50,6 +50,8 @@ def lyrics_unavailable(result):
     """Recognize older subtitle-free results without opening every timeline."""
     if not result:
         return False
+    if lyrics_declined(result):
+        return False
     quality = result.get('quality') or {}
     return (result.get('validation_scope') in ('playback_without_lyrics', 'playback_audio_preview')
             or quality.get('lines') == 0
@@ -78,9 +80,12 @@ def playback_problem(folder, result, *, video=True):
     if not isinstance(duration, (int, float)) or not 0 < duration < math.inf:
         return 'audio'
     try:
-        if not _usable_cues(folder/cues['path'], cues['sha256'], duration):
+        if lyrics_declined(result):
+            if json.loads((folder/cues['path']).read_text()) != []:
+                return 'subtitles'
+        elif not _usable_cues(folder/cues['path'], cues['sha256'], duration):
             return 'subtitles'
-    except OSError:
+    except (OSError, ValueError):
         return 'subtitles'
     if (not isinstance(gain, (int, float)) or not 0 < gain <= 1 or
             any(not valid_artifact(folder, artifacts.get(name)) for name in playback_stems(artifacts))):
@@ -114,7 +119,7 @@ def can_restore_video(folder, result, *, verify_hash=True):
     try:
         artifacts = result['artifacts']
         required = {'subtitles', *playback_stems(artifacts)}
-        if not result['reconstruction']['source_pcm_sha256'] or not result['language'] or playback_problem(folder, result, video=False):
+        if not result['reconstruction']['source_pcm_sha256'] or not (result['language'] or lyrics_declined(result)) or playback_problem(folder, result, video=False):
             return False
         video = folder/artifacts.get('mv', {'path':'mv.mp4'})['path']
         if video.resolve() != video or not video.is_relative_to(folder):

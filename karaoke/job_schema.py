@@ -12,13 +12,18 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import parse_qs, urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 def playback_stems(artifacts):
     """Published playback layouts; old three-track songs remain playable."""
     return (('accompaniment', 'lead_vocals') if 'accompaniment' in artifacts else
             ('instrumental', 'backing_vocals', 'lead_vocals'))
+
+
+def lyrics_declined(result):
+    """The singer chose to play without added lyrics; an empty timeline alone never means this."""
+    return (result or {}).get('validation_scope') == 'playback_lyrics_declined'
 
 
 def playback_version(result):
@@ -226,6 +231,8 @@ class JobRequest(BaseModel):
     artist: str | None = Field(default=None, max_length=200)
     language: str | None = Field(default=None, max_length=80)
     mv_audio: Literal['instrumental_backing', 'instrumental'] = 'instrumental_backing'
+    # Left out of stored requests unless chosen, so existing songs keep their identity.
+    without_lyrics: bool = Field(default=False, exclude_if=lambda value: not value)
     force: bool = False
 
     @field_validator('url')
@@ -246,6 +253,12 @@ class JobRequest(BaseModel):
         if not lines or any(len(line) > 200 for line in lines) or sum(map(len, lines)) > 50000:
             raise ValueError('歌词不能为空，每行最多 200 字符，总计最多 50000 字符')
         return lines
+
+    @model_validator(mode='after')
+    def one_lyric_choice(self):
+        if self.without_lyrics and self.lyrics:
+            raise ValueError('不能同时提供歌词并选择不加歌词')
+        return self
 
     @field_validator('language', mode='before')
     @classmethod

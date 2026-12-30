@@ -2066,3 +2066,46 @@ def test_recreated_song_keeps_known_metadata_before_any_worker_runs(tmp_path, re
         assert pipeline.song_info['title'] == 'Test song'
         other = client.post('/v1/room/entries', json=dict(url='https://www.youtube.com/watch?v=abcdefghijk')).json()['entries'][-1]
         assert other['title'] == '新点的歌'
+
+
+def test_failed_lookup_can_continue_without_lyrics(tmp_path):
+    def worker(folder):
+        if json.loads((folder/'request.json').read_text()).get('without_lyrics'):
+            return fake_worker(folder, after="""r=json.loads((p/'result.json').read_text()); (p/'cues.json').write_text('[]')
+r['artifacts']['subtitles'].update(bytes=2,sha256=hashlib.sha256(b'[]').hexdigest())
+r.update(validation_scope='playback_lyrics_declined',quality={'lines':0})
+(p/'result.json').write_text(json.dumps(r))""")
+        return [sys.executable, '-c', 'import pathlib,sys; pathlib.Path(sys.argv[1]).write_text(sys.argv[2]); sys.exit(1)',
+                str(folder/'error.json'), json.dumps(dict(code='prepare_lyrics_failed', message='Failed'))]
+    app = create_app(tmp_path, worker_command=worker, version='test')
+    with TestClient(app) as client:
+        entry = client.post('/v1/room/entries', json={'url':URL}).json()['entries'][0]
+        command = dict(action='without_lyrics', entry_id=entry['id'])
+        assert not entry['can_skip_lyrics'] and client.post('/v1/room/commands', json=command).status_code == 409
+        assert finished(client, entry['job_id'])['status'] == 'failed'
+        assert client.get('/v1/room').json()['entries'][0]['can_skip_lyrics']
+        after = client.post('/v1/room/commands', json=command).json()['entries'][0]
+        assert (after['id'], after['job_id']) == (entry['id'], entry['job_id'])
+        assert finished(client, entry['job_id'])['playable']
+        snapshot = client.get('/v1/room').json()
+        for song in (snapshot['entries'][0], snapshot['library'][0]):
+            assert song['status'] == 'completed' and song['without_lyrics']
+            assert not song['lyrics_unavailable'] and not song['lyrics_need_review']
+        assert client.post('/v1/room/commands', json=command).status_code == 409
+        # Singing it again reuses the finished version.
+        again = client.post('/v1/room/entries', json={'job_id':entry['job_id']}).json()['entries'][-1]
+        assert again['job_id'] == entry['job_id'] and again['status'] == 'completed'
+
+
+@pytest.mark.parametrize('code', ['download_failed', 'separate_lead_failed', 'subtitles_failed'])
+def test_other_failures_do_not_offer_to_drop_lyrics(tmp_path, code):
+    app = create_app(tmp_path, version='test')
+    job, _ = app.state.store.create(JobRequest(url=URL), 'test')
+    assert 'without_lyrics' not in job['input'], 'An unused option would change every stored song identity'
+    room = app.state.room
+    entry = room.add(AddSong(job_id=job['id']))['entries'][0]
+    app.state.store.update(job['id'], status='failed', error=dict(code=code, message='Failed'))
+    assert not room.snapshot()['entries'][0]['can_skip_lyrics']
+    with pytest.raises(HTTPException) as caught:
+        room.command(RoomCommand(action='without_lyrics', entry_id=entry['id']))
+    assert caught.value.status_code == 409
