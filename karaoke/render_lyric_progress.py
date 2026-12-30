@@ -263,7 +263,7 @@ def main():
         command += ['-loop', '1', '-framerate', str(fps), '-i', str(intro_path)]
     filters = (
         '[0:v]scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,'
-        f'fps={fps},setpts=PTS-STARTPTS[base];[1:v]setpts=PTS-STARTPTS[text];')
+        f'setpts=PTS-STARTPTS,fps={fps}[base];[1:v]setpts=PTS-STARTPTS[text];')
     if scrim_path:
         filters += f'[base][{scrim_index}:v]overlay=0:0:format=auto[readable];'
     filters += f'[{"readable" if scrim_path else "base"}][text]overlay=0:H-{main_height}-{args.bottom_margin}:format=auto'

@@ -59,6 +59,15 @@ export KARAOKE_SEPARATOR_PYTHON="$PWD/.venv-separator/bin/python"
 
 已验证的 Linux 组合为 Ubuntu 24.04、RTX 5090、驱动 580.126.09，以及主环境和分离环境的 `torch==2.11.0` / `torchaudio==2.11.0`（CUDA 13.0 wheel）。Mac 分离环境另使用 torch 2.13.0。`benchmark_neural.py` 会检查 audio-separator 版本，并按模型配置设置类型、重叠和推理参数；权重使用下表中的配套版本。
 
+Apple 芯片可改用 MLX 推理同一份权重（可选；默认仍为 PyTorch）。只新增 5 个包，不改动已有依赖：
+
+```sh
+.venv-separator/bin/python -m pip install --no-deps 'mlx==0.32.5' 'mlx-metal==0.32.5' 'mlx-audio-separator==0.1.20' 'mlx-audio-io==1.3.24' 'mlx-spectro==0.9.10'
+export KARAOKE_SEPARATION_BACKEND=mlx
+```
+
+`separate_mlx.py` 会核对包版本和全部权重，并修正该包对 Mel-Band 模型多做的一次归一化。
+
 ### 字幕字体
 
 在处理歌曲的电脑上安装一次源泉圆体，手机和电视直接播放带字幕的 MV。

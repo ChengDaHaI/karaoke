@@ -12,6 +12,7 @@
 | `pipeline.py` | 下载、分离、歌词、对齐、封装和校验的调度 |
 | `song_sources.py`、`lyric_*.py`、`local_asr.py` | 来源身份、歌词检索、文本证据与识别 |
 | `benchmark_neural.py` | 正式流程使用的分离子进程入口；名字沿用早期实验 |
+| `separate_mlx.py` | 可选的 MLX 分离入口，用于 Apple 芯片 |
 | `experiments/cjk-onsets-v003/run.py` | 正式流程使用的中日文多窗口对齐，目录名沿用早期实验 |
 | `align_*.py`、`phoneme_progress.py`、`timing_validation.py` | 声学对齐、字词位置和时间检查 |
 | `exact_stems.py`、`three_stems.py` | 音轨导出、共同增益与完整性检查 |

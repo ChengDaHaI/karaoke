@@ -68,6 +68,24 @@ def decode_source(path):
     return audio, int(stream['sample_rate']), {'stream': stream, 'command': command}
 
 
+def same_recording(paths, gain, audio, rate):
+    """Match a new decode to the retained tracks when another FFmpeg rounds it differently.
+
+    The tracks sum to the original source at one recorded gain. Decoder rounding
+    and two 24-bit tracks stay below 2**-20; a different encode or mix does not.
+    """
+    with ExitStack() as stack:
+        tracks = [stack.enter_context(sf.SoundFile(p)) for p in paths]
+        if any((t.samplerate, t.frames, t.channels) != (rate, *audio.shape) for t in tracks):
+            return False
+        for start in range(0, len(audio), 65536):
+            source = audio[start:start+65536]
+            total = sum(t.read(len(source), dtype='float64', always_2d=True) for t in tracks)
+            if np.max(np.abs(total-source*gain)) > 2**-20:
+                return False
+    return True
+
+
 def cache_source(path, pcm):
     """Keep the exact native decode for both packaging stages in this attempt."""
     pcm = Path(pcm)

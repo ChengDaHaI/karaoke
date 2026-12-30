@@ -23,6 +23,19 @@ PRESETS = {
 }
 
 
+def lyrics_need_review(result):
+    """Published text always starts unreviewed; report only doubts the checks actually recorded."""
+    quality = result.get('quality') or {}
+    provenance = quality.get('lyrics_provenance') or {}
+    timing = quality.get('timing_review') or {}
+    agreement = ((provenance.get('lyric_lookup') or {}).get('crosscheck') or {}).get('status')
+    text_confirmed = provenance.get('kind') in ('user_supplied', 'verified_catalog') or agreement == 'corroborated'
+    return bool(result.get('validation_scope') == 'playback_with_lyrics_review' or
+                quality.get('playback_fallback') or
+                provenance.get('needs_review') and not text_confirmed or
+                any(timing.get(key) for key in ('unresolved', 'estimated_spans', 'pending_review_lines', 'unverified_lines')))
+
+
 def artifact_url(job_id, name, artifact):
     url = f'/v1/jobs/{job_id}/artifacts/{name}'
     return url + ('?' + urlencode({'v': artifact['sha256']}) if artifact.get('sha256') else '')
@@ -569,8 +582,7 @@ class Room:
             poster=(artifacts['poster']
                     if (job['status'] == 'completed' or job.get('restore_video')) and 'poster' in artifacts
                     else thumbnail_url(song_info.get('thumbnail')) or featured.get('poster')),
-            lyrics_need_review=(result.get('validation_scope') == 'playback_with_lyrics_review' or
-                                result.get('quality', {}).get('lyrics_provenance', {}).get('needs_review', False)),
+            lyrics_need_review=lyrics_need_review(result),
             opening_countdown=result.get('quality', {}).get('opening_countdown'),
             artifacts=artifacts, playback_version=playback_version(result))
 

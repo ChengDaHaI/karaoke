@@ -216,6 +216,35 @@ def test_room_distinguishes_missing_lyrics_from_alignment_review(tmp_path):
                 assert song['status'] == ('failed' if mode == 'unavailable' else 'completed')
 
 
+@pytest.mark.parametrize(('changes', 'expected'), [
+    ({}, False),
+    (dict(agreement='conflicting'), True),
+    (dict(agreement='insufficient_sources'), True),
+    (dict(kind='asr_draft', agreement=None), True),
+    (dict(kind='user_supplied', agreement=None), False),
+    (dict(timing=dict(unverified_lines=[3])), True),
+    (dict(timing=dict(estimated_spans=[dict(line=2)])), True),
+    (dict(fallback=dict(subtitle_mode='estimated_word')), True),
+    (dict(scope='playback_with_lyrics_review'), True)])
+def test_lyric_review_label_needs_a_recorded_doubt(tmp_path, changes, expected):
+    app = create_app(tmp_path, version='test')
+    job = ready_job(app.state.store)
+    provenance = dict(kind=changes.get('kind', 'online_lyric_text'), needs_review=True)
+    if agreement := changes.get('agreement', 'corroborated'):
+        provenance['lyric_lookup'] = dict(crosscheck=dict(status=agreement))
+    timing = dict(dict(unresolved=[], estimated_spans=[], pending_review_lines=[], unverified_lines=[]),
+                  **changes.get('timing', {}))
+    quality = dict(lyrics_provenance=provenance, timing_review=timing, fallback_units=4)
+    if 'fallback' in changes:
+        quality['playback_fallback'] = changes['fallback']
+    app.state.store.update(job['id'], result=dict(job['result'], quality=quality,
+                                                  validation_scope=changes.get('scope', 'playback_lyrics_first')))
+    with TestClient(app) as client:
+        client.post('/v1/room/entries', json={'job_id': job['id']})
+        snapshot = client.get('/v1/room').json()
+        assert [song['lyrics_need_review'] for song in (snapshot['entries'][0], snapshot['library'][0])] == [expected]*2
+
+
 @pytest.mark.parametrize('damage', ['missing', 'truncated', 'edited', 'failed_refresh', 'no_subtitles', 'empty_timeline', 'mv', 'no_mv'])
 def test_damaged_publication_stays_queued_until_repaired(tmp_path, damage):
     import os

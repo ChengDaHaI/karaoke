@@ -22,6 +22,8 @@ include = ["karaoke"]
 allowed-unresolved-imports = [
     "audio_separator.**",
     "faster_whisper.**",
+    "mlx.**",
+    "mlx_audio_separator.**",
     "modules.rmvpe.spec",
     "modules.task.forced_alignment",
     "qwen_asr",

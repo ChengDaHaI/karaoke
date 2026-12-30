@@ -31,6 +31,7 @@ from .cache import can_restore_video
 from .job_schema import (
     JobRequest,
     download_backoff,
+    playback_stems,
     preparation_rank,
     provider_error,
     retry_fields,
@@ -252,6 +253,7 @@ class Pipeline:
         self.output = Path(output).resolve()
         self.output.mkdir(parents=True, exist_ok=True)
         self.separator_python = separator_python or sys.executable
+        self.separation_backend = os.getenv('KARAOKE_SEPARATION_BACKEND') or 'torch'
         self.device, self.text_model = device, text_model
         self.compute_concurrency = int(os.getenv('KARAOKE_COMPUTE_CONCURRENCY', '1'))
         if self.compute_concurrency < 1:
@@ -296,14 +298,16 @@ class Pipeline:
             'align_context': [*phonemes, 'align_repeated_lyrics.py', 'cjk_recovery.py', 'qwen_witness.py',
                               'experiments/cjk-onsets-v003/run.py', 'experiments/cjk-onsets-v003/protocol.json'],
         }.items()}
+        separation_code = [ROOT/'benchmark_neural.py',
+                           *([ROOT/'separate_mlx.py'] if self.separation_backend == 'mlx' else [])]
         specs = {
             'decode_audio': (['download/source.mkv'], ['source-44100.wav'], []),
-            'separate_music': (['source-44100.wav'], ['music-separation'], [ROOT/'benchmark_neural.py']),
+            'separate_music': (['source-44100.wav'], ['music-separation'], separation_code),
             'resample_vocals': (['music-separation/song/vocals.wav'],
                                 ['vocals-16k.wav'] + (['vocals-asr.mp3'] if self.strict_audio else []), []),
             'transcribe': (['vocals-asr.mp3', 'source-44100.wav'], ['asr'], [ROOT/p for p in
                 ('transcribe_lyrics.py', 'local_asr.py', 'anchors_from_asr.py', 'subtitles.py', 'job_schema.py')]),
-            'separate_lead': (['music-separation/song/vocals.wav'], ['lead-separation'], [ROOT/'benchmark_neural.py']),
+            'separate_lead': (['music-separation/song/vocals.wav'], ['lead-separation'], separation_code),
             'package_three_stems': (['download/source.mkv', 'music-separation/song/vocals.wav',
                                      'lead-separation/song/vocals.wav'],
                                     ['stems'], [ROOT/'exact_stems.py', ROOT/'three_stems.py']),
@@ -997,7 +1001,7 @@ class Pipeline:
             original_audio=str(output/'source-44100.wav'), lyrics=str(output/'lyrics.json'),
             anchors=str(output/'anchors.json'), output=str(output/'alignment'))])
         self.run('align_words', [sys.executable, ROOT/'align_lyrics_whisper.py', '--jobs',
-            output/'alignment-jobs.json', '--device', self.device])
+            output/'alignment-jobs.json', '--device', os.getenv('KARAOKE_ALIGN_DEVICE') or self.device])
         raw = json.loads((output/'alignment/raw.json').read_text())
         if alignment_recovery_summary(raw)['unresolved_localization_lines']:
             raise StageFailure('align_words', '部分唱句仍与识别位置冲突；定位诊断已保留')
@@ -1256,6 +1260,8 @@ class Pipeline:
             raise StageFailure('configuration', '请在启动服务前设置 OPENAI_API_KEY，用于 ASR 和歌词整理')
         if not shutil.which(self.separator_python):
             raise StageFailure('configuration', '找不到分离环境的 Python，请设置 KARAOKE_SEPARATOR_PYTHON')
+        if self.separation_backend not in ('torch', 'mlx'):
+            raise StageFailure('configuration', 'KARAOKE_SEPARATION_BACKEND 只能是 torch 或 mlx')
         import soundfile as sf
         text_error = None
         artifacts = dict(instrumental='stems/instrumental.wav',
@@ -1290,9 +1296,10 @@ class Pipeline:
                 '-map', '0:a:0', '-ar', '44100', '-ac', '2', '-c:a', 'pcm_f32le', audio])
             self.inputs(audio, 'mixture-inputs.json')
             duration = sf.info(audio).duration
-            common = [self.separator_python, '-u', ROOT/'benchmark_neural.py', '--device', self.device,
-                      '--batch-size', os.getenv('KARAOKE_SEPARATION_BATCH_SIZE', '1'),
-                      *([] if self.strict_audio else ['--target-only'])]
+            runner = ([ROOT/'separate_mlx.py'] if self.separation_backend == 'mlx' else
+                      [ROOT/'benchmark_neural.py', '--device', self.device,
+                       '--batch-size', os.getenv('KARAOKE_SEPARATION_BATCH_SIZE', '1')])
+            common = [self.separator_python, '-u', *runner, *([] if self.strict_audio else ['--target-only'])]
             self.run('separate_music', common + ['--model', 'vocals_mel_band_roformer.ckpt', '--config',
                 ROOT/'models/pretrained/vocals_mel_band_roformer.yaml', '--inputs', self.output/'mixture-inputs.json',
                 '--output', self.output/'music-separation'])
@@ -1775,7 +1782,7 @@ class Pipeline:
 
     def restore_video(self):
         """Rebuild only the video; never run a model or change cached audio/cues."""
-        from .exact_stems import decode_source, pcm_sha
+        from .exact_stems import decode_source, pcm_sha, same_recording
         started = time.perf_counter()
         result = json.loads((self.output/'result.json').read_text())
         if not can_restore_video(self.output, result, verify_hash=True):
@@ -1784,8 +1791,11 @@ class Pipeline:
         self.phase('verify_video', True)
         verified = time.perf_counter()
         try:
-            audio, _, _ = decode_source(self.source)
-            if pcm_sha(audio) != result['reconstruction']['source_pcm_sha256']:
+            audio, rate, _ = decode_source(self.source)
+            tracks = [self.output/result['artifacts'][name]['path'] for name in playback_stems(result['artifacts'])]
+            gain = (result.get('audio_storage') or {}).get('source_gain', 1.)
+            if (pcm_sha(audio) != result['reconstruction']['source_pcm_sha256'] and
+                    not same_recording(tracks, gain, audio, rate)):
                 raise StageFailure('verify_video', '下载的视频音频与缓存版本不同，已保留原音轨和字幕；需重新完整准备该版本')
             del audio
         finally:

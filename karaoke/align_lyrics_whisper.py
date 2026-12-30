@@ -1322,7 +1322,8 @@ def main():
     parser.add_argument('--device', default='mps', choices=['cpu', 'mps', 'cuda'])
     parser.add_argument('--dynamic-heads', action='store_true')
     args = parser.parse_args()
-    torch.set_num_threads(4)
+    # On the CPU this stage does the main work while separation keeps the GPU.
+    torch.set_num_threads(max(4, min(8, torch.get_num_threads())) if args.device == 'cpu' else 4)
     torch.manual_seed(42)
     jobs = json.loads(args.jobs.read_text())
     model_root = Path(__file__).resolve().parent/'models/alignment/whisper'

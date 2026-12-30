@@ -8501,6 +8501,27 @@ def test_playback_fallback_keeps_unverified_asr_draft_out_of_subtitles(tmp_path)
     assert warning['subtitle_mode'] == 'unavailable' and warning['unverified_asr_text_omitted']
 
 
+@pytest.mark.parametrize(('setting', 'expected'), [(None, 'mps'), ('', 'mps'), ('cpu', 'cpu')])
+def test_alignment_can_leave_the_gpu_to_lead_separation(tmp_path, monkeypatch, setting, expected):
+    if setting is None:
+        monkeypatch.delenv('KARAOKE_ALIGN_DEVICE', raising=False)
+    else:
+        monkeypatch.setenv('KARAOKE_ALIGN_DEVICE', setting)
+    pipeline, devices = Pipeline(dict(url=URL), tmp_path, device='mps'), {}
+    def run(stage, command, **kwargs):
+        devices[stage] = command[command.index('--device')+1]
+        if stage == 'align_words':
+            (tmp_path/'alignment').mkdir()
+            (tmp_path/'alignment/raw.json').write_text('[]')
+            (tmp_path/'alignment/cues.json').write_text('[]')
+        else:
+            raise StageFailure(stage, 'stop after the next stage')
+    monkeypatch.setattr(pipeline, 'run', run)
+    with pytest.raises(StageFailure, match='stop after'):
+        pipeline.align(dict(language='Chinese', lines=['唱歌']), 1)
+    assert devices == {'align_words': expected, 'align_phonemes': 'mps'}
+
+
 def test_audio_pipeline_runs_separation_and_alignment_but_cannot_claim_a_full_mv(tmp_path, monkeypatch):
     import soundfile as sf
 
@@ -9192,6 +9213,72 @@ def test_roformer_batches_preserve_window_boundaries_and_partial_tail():
     for stem in expected:
         np.testing.assert_array_equal(actual[stem], expected[stem])
     np.testing.assert_allclose(actual['vocals']+actual['other'], audio, atol=2e-7)
+
+
+@pytest.mark.parametrize('length', [5, 16, 61, 64])
+def test_mlx_windows_match_the_production_overlap_add(length):
+    import torch
+
+    from karaoke.benchmark_neural import demix_batched
+    from karaoke.separate_mlx import separate
+    chunk = 16
+    def forward(x):  # Context-dependent, so a misplaced or skipped window changes the result.
+        return x*.25 + x.mean(-1, keepdims=True)
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.tensor(1.))
+        def forward(self, x):  # ty: ignore[invalid-mutable-override] # nn.Module types forward as a callable attribute.
+            return x*.25 + x.mean(dim=-1, keepdim=True)
+    cfg = SimpleNamespace(training=SimpleNamespace(target_instrument='vocals'),
+        model=SimpleNamespace(stft_hop_length=2), inference=SimpleNamespace(dim_t=9),
+        audio=SimpleNamespace(sample_rate=8))
+    instance = SimpleNamespace(model_data_cfgdict=cfg, model_run=Model(),
+        is_roformer=True, pitch_shift=0, overlap=1, secondary_stem_name='other')
+    x = np.random.default_rng(7).normal(size=(length, 2)).astype('float32')
+    gain = min(1., .7/np.abs(x).max())
+    padded = np.pad((x*gain).T, ((0, 0), (chunk//2, chunk//2)), mode='reflect')
+    expected = demix_batched(instance, padded, 1)['vocals'].T[chunk//2:chunk//2+length]/gain
+    np.testing.assert_allclose(separate(forward, x, chunk), expected, atol=1e-6)
+
+
+def test_mlx_model_refuses_partly_loaded_weights():
+    from karaoke.separate_mlx import check_weights
+    shapes = {'layer.weight': (2, 2), 'freq_indices': (4,)}
+    check_weights(shapes, {'layer.weight': (2, 2)})
+    for loaded in ({}, {'layer.weight': (2, 3)}, {'layer.weight': (2, 2), 'unused.weight': (1,)}):
+        with pytest.raises(ValueError, match='does not match the checkpoint'):
+            check_weights(shapes, loaded)
+
+
+@pytest.mark.parametrize('backend', [None, 'mlx', 'other'])
+def test_separation_backend_switches_both_steps_and_their_cache(tmp_path, monkeypatch, backend):
+    if backend:
+        monkeypatch.setenv('KARAOKE_SEPARATION_BACKEND', backend)
+    else:
+        monkeypatch.delenv('KARAOKE_SEPARATION_BACKEND', raising=False)
+    pipeline, commands = Pipeline(dict(url=URL), tmp_path, audio_only=True, device='mps'), {}
+    monkeypatch.setenv('OPENAI_API_KEY', 'unit-test-placeholder')
+    monkeypatch.setattr(pipeline, 'download', lambda: ({}, 1))
+    monkeypatch.setattr(pipeline, 'inputs', lambda *args: None)
+    monkeypatch.setattr('soundfile.info', lambda path: SimpleNamespace(duration=1))
+    def run(stage, command, **kwargs):
+        commands[stage] = [str(a) for a in command]
+        if stage == 'separate_lead':
+            raise StageFailure(stage, 'stop after separation')
+    monkeypatch.setattr(pipeline, 'run', run)
+    monkeypatch.setattr(pipeline, 'prepare_text', lambda metadata, duration, lead: lead.result())
+    with pytest.raises(StageFailure, match='torch 或 mlx' if backend == 'other' else 'stop after separation'):
+        pipeline.execute()
+    if backend == 'other':
+        assert not commands
+        return
+    script = 'separate_mlx.py' if backend else 'benchmark_neural.py'
+    for stage in ('separate_music', 'separate_lead'):
+        assert commands[stage][2].endswith('/'+script)
+        assert ('--device' in commands[stage]) == (backend is None)
+        code = {path.name for path in pipeline.stage_spec(stage, commands[stage])['code']}
+        assert {name for name in code if name.endswith('.py')} == {'benchmark_neural.py', script}
 
 
 @pytest.mark.parametrize('retry_at,old_repaired,keep_going,expected_index', [
@@ -10885,10 +10972,10 @@ def test_cached_video_restore_preserves_audio_version_across_upgrade(tmp_path, q
         assert not fresh['restore_video']
 
 
-@pytest.mark.parametrize('source_matches', [True, False])
+@pytest.mark.parametrize('recording', ['same', 'other_decoder', 'different'])
 @pytest.mark.parametrize('compact', [False, True])
 @pytest.mark.parametrize('mv_audio', ['instrumental', 'instrumental_backing'])
-def test_video_only_pipeline_uses_retained_audio_and_cues(tmp_path, monkeypatch, source_matches, compact, mv_audio):
+def test_video_only_pipeline_uses_retained_audio_and_cues(tmp_path, monkeypatch, recording, compact, mv_audio):
     import shutil
     from pathlib import Path
 
@@ -10900,11 +10987,14 @@ def test_video_only_pipeline_uses_retained_audio_and_cues(tmp_path, monkeypatch,
         'color=c=black:s=320x180:r=30:d=2', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2',
         '-c:v', 'libx264', '-c:a', 'pcm_s16le', str(source)], check=True)
     audio, rate, _ = decode_source(source)
+    # Another FFmpeg release rounds lossy audio differently; a real change is far larger.
+    offset = {'same': 0, 'other_decoder': 4e-7, 'different': 1e-4}[recording]
+    audio = audio+offset*np.where(np.arange(len(audio)) % 2, 1, -1)[:, None]
     store = Store(tmp_path/'cache')
     job = cache_fixture(store, '1', restorable=True)
     folder, result = store.root/job['id'], job['result']
     result.update(duration_seconds=2, mv_audio=mv_audio)
-    result['reconstruction']['source_pcm_sha256'] = pcm_sha(audio) if source_matches else 'different-recording'
+    result['reconstruction']['source_pcm_sha256'] = pcm_sha(audio)
     for name, level in [('instrumental', .5), ('backing_vocals', .25), ('lead_vocals', .25)]:
         sf.write(folder/name, audio*level, rate, format='WAV', subtype='DOUBLE')
     if compact:
@@ -10930,7 +11020,7 @@ def test_video_only_pipeline_uses_retained_audio_and_cues(tmp_path, monkeypatch,
         pipeline.source.parent.mkdir()
         shutil.copyfile(source, pipeline.source)
     monkeypatch.setattr(pipeline, 'download', download)
-    if source_matches:
+    if recording != 'different':
         restored = pipeline.restore_video()
         assert set(restored['video_restore']['timings']) == {'verify_video', 'render', 'mux_video'}
         assert restored['video_audio'] == 'silent_aac'

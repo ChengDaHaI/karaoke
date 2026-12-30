@@ -28,7 +28,7 @@ HTTP 和 SSE 的房间快照共用 `stream`（服务实例标识）和 `sequence
 
 处理中的房间条目和曲库歌曲通过 `preparation_started_at` 提供本次开始时间（ISO 8601），其他状态为 `null`。前端结合快照的 `server_time` 校正时钟并显示累计用时，不额外轮询；重试使用新一次处理的开始时间。
 
-待唱 `entries`、本机选曲 `playback_entry` 和曲库 `library` 的任务条目都带歌词标记。`lyrics_unavailable` 表示缺字幕，优先于 `lyrics_need_review`（歌词或对齐待复核）。字幕缺失、正文为空或时间无效时显示准备失败。读取时发现音轨、字幕或视频损坏，会推送失败状态并保留待唱项。`retry` 按原请求修复，保留条目 ID 和位置。
+待唱 `entries`、本机选曲 `playback_entry` 和曲库 `library` 的任务条目都带歌词标记。`lyrics_unavailable` 表示缺字幕，优先于 `lyrics_need_review`（检查记录了歌词正文或对齐疑点；不等同于 `lyrics_provenance.needs_review`，后者只表示未经人工校对）。字幕缺失、正文为空或时间无效时显示准备失败。读取时发现音轨、字幕或视频损坏，会推送失败状态并保留待唱项。`retry` 按原请求修复，保留条目 ID 和位置。
 
 常规歌词查找和同源人工字幕都未取得正文时，任务必须返回 `failed`、`error.code=prepare_lyrics_failed`，保留音轨与查找诊断，不发布无字幕成品。空字幕时间轴一律不能通过产物验收，旧的 `playback_without_lyrics` 标记也不例外；已有正文的对齐失败继续按原有规则处理。
 
@@ -456,7 +456,9 @@ ASR 固定宽度断行若留下孤立的单字或单词，会在同一短句内�
 | `KARAOKE_HOST` | 默认 `0.0.0.0`，监听所有 IPv4 接口。设为 `127.0.0.1` 可仅监听本机 |
 | `KARAOKE_CORS_ORIGINS` | 允许调用接口的前端来源，逗号分隔；默认允许本地 8745 预览页 |
 | `KARAOKE_DEVICE` | 默认 `auto`：CUDA → MPS → CPU；也可显式指定 |
+| `KARAOKE_ALIGN_DEVICE` | 默认沿用 `KARAOKE_DEVICE`；设为 `cpu` 时仅歌词对齐（`align_words`）改用 CPU，让 GPU 专供同时进行的主唱分离 |
 | `KARAOKE_SEPARATOR_PYTHON` | 分离环境的 Python；未设置时使用启动流水线的当前 Python，不自动查找相邻项目的环境 |
+| `KARAOKE_SEPARATION_BACKEND` | 默认 `torch`；Apple 芯片可设为 `mlx`，用同一权重、窗口和 FP32 精度在 GPU 上推理，需按 SETUP 在分离环境加装 MLX |
 | `KARAOKE_SEPARATION_BATCH_SIZE` | 分离窗口批量大小，默认 `1`；按显存实测选择 |
 | `KARAOKE_REQUIRE_CACHED_SOURCE` | `1` 时只接受同源且哈希完整的媒体缓存，不重新下载媒体 |
 | `KARAOKE_MAX_DURATION_SECONDS` | 默认 `900` |
