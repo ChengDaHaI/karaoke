@@ -1303,6 +1303,24 @@ def refine_chinese_onsets(cues, raw_blocks, audio, language):
     return changes
 
 
+def reuse_encoded_audio(encoder, limit=4):
+    """Recognition, word timing and retries each encode the same window again.
+
+    Only an exactly equal input reuses its output, so results cannot change.
+    """
+    encode, recent = encoder.forward, []
+    def forward(mel):
+        for i, (known, encoded) in enumerate(recent):
+            if known.dtype == mel.dtype and known.device == mel.device and torch.equal(known, mel):
+                recent.append(recent.pop(i))
+                return encoded
+        encoded = encode(mel)
+        recent.append((mel.clone(), encoded))
+        del recent[:-limit]
+        return encoded
+    encoder.forward = forward
+
+
 def load_aligner(name, device):
     if device == 'mps':
         whisper_timing.dtw = lambda x: dtw_cpu(x.detach().cpu().double().numpy())  # ty: ignore[invalid-assignment] # Replace the third-party DTW function for MPS support.
@@ -1312,6 +1330,7 @@ def load_aligner(name, device):
     heads = model._buffers.pop('alignment_heads')
     model.to(device)
     model.register_buffer('alignment_heads', heads, persistent=False)
+    reuse_encoded_audio(model.encoder)
     return model
 
 

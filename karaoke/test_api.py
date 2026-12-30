@@ -3889,7 +3889,8 @@ def test_direct_lyrics_reach_acoustic_aligner_without_asr_anchors(tmp_path, monk
         assert options['language'] == 'en' and options['original_split']
         raise ReachedAlignment
     model = SimpleNamespace(_buffers={'alignment_heads': None}, to=lambda device: None,
-                            register_buffer=lambda *a, **kw: None, align=align)
+                            register_buffer=lambda *a, **kw: None, align=align,
+                            encoder=SimpleNamespace(forward=None))
     monkeypatch.setattr(aligner.stable_whisper, 'load_model', lambda *a, **kw: model)
     monkeypatch.setattr(aligner, 'sha', lambda path:'test-model-hash')
     sf.write(tmp_path/'audio.wav', np.ones(32000)*.1, 16000)
@@ -8499,6 +8500,36 @@ def test_playback_fallback_keeps_unverified_asr_draft_out_of_subtitles(tmp_path)
     assert json.loads((tmp_path/'lyrics.json').read_text()) == draft
     warning = json.loads((tmp_path/'playback-warning.json').read_text())
     assert warning['subtitle_mode'] == 'unavailable' and warning['unverified_asr_text_omitted']
+
+
+def test_alignment_reuses_only_exactly_equal_encoded_audio():
+    import torch
+
+    from karaoke.align_lyrics_whisper import reuse_encoded_audio
+    class Encoder(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+        def forward(self, mel):  # ty: ignore[invalid-mutable-override] # nn.Module types forward as a callable attribute.
+            self.calls += 1
+            return mel*2
+    encoder = Encoder()
+    reuse_encoded_audio(encoder, limit=2)
+    first = torch.arange(6.).reshape(1, 2, 3)
+    window = first.clone()
+    assert torch.equal(encoder(window), first*2) and torch.equal(encoder(first.clone()), first*2)
+    assert encoder.calls == 1
+    window += 1  # A caller may recycle its buffer; the stored input must not follow it.
+    assert torch.equal(encoder(window), (first+1)*2) and encoder.calls == 2
+    assert torch.equal(encoder(first), first*2) and encoder.calls == 2
+    changed = first.clone()
+    changed[0, 1, 2] = torch.nextafter(changed[0, 1, 2], torch.tensor(9.))
+    assert torch.equal(encoder(changed), changed*2) and encoder.calls == 3
+    # The least recently used window was dropped, and shape or precision never match by value.
+    encoder(window)
+    assert encoder.calls == 4
+    assert encoder(changed.double()).dtype == torch.float64
+    assert encoder(changed[0]).shape == (2, 3) and encoder.calls == 6
 
 
 @pytest.mark.parametrize(('setting', 'expected'), [(None, 'mps'), ('', 'mps'), ('cpu', 'cpu')])
